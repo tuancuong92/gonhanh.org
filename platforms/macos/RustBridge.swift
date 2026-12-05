@@ -626,6 +626,9 @@ private let FLAG_KEY_CONSUMED: UInt8 = 0x01 // Key was consumed by shortcut, don
 
 class RustBridge {
     private static var isInitialized = false
+    private static let enabledLock = NSLock()
+    private static var requestedEnabled = false
+    private static var appBlocked = false
 
     static func initialize() {
         guard !isInitialized else { return }
@@ -673,9 +676,56 @@ class RustBridge {
         ime_method(UInt8(method))
     }
 
+    /// Compute effective engine enabled state from requested state, per-app block list, and input source gate.
+    static func effectiveEnabled(requested: Bool, appBlocked: Bool, inputSourceAllowed: Bool = true) -> Bool {
+        requested && !appBlocked && inputSourceAllowed
+    }
+
     static func setEnabled(_ enabled: Bool) {
-        // GATE: Only enable if input source is allowed, always allow disable
-        ime_enabled(enabled && InputSourceObserver.shared.isAllowedInputSource)
+        // GATE: Only enable if input source is allowed and current app is not blocked
+        let inputAllowed = InputSourceObserver.shared.isAllowedInputSource
+        enabledLock.lock()
+        requestedEnabled = enabled
+        let effective = effectiveEnabled(
+            requested: requestedEnabled,
+            appBlocked: appBlocked,
+            inputSourceAllowed: inputAllowed
+        )
+        ime_enabled(effective)
+        enabledLock.unlock()
+    }
+
+    /// Block or unblock the engine for the current app without altering requested enabled state.
+    static func setAppBlocked(_ blocked: Bool) {
+        let inputAllowed = InputSourceObserver.shared.isAllowedInputSource
+        enabledLock.lock()
+        let changed = (appBlocked != blocked)
+        appBlocked = blocked
+        let effective = effectiveEnabled(
+            requested: requestedEnabled,
+            appBlocked: appBlocked,
+            inputSourceAllowed: inputAllowed
+        )
+        ime_enabled(effective)
+        enabledLock.unlock()
+
+        if changed {
+            clearBuffer()
+            resetModifierTrackingState()
+            Log.info("AppBlocked: \(blocked) → effective=\(effective)")
+        }
+    }
+
+    /// Thread-safe read of whether the current app is blocked via `disabledApps`.
+    static var isAppBlocked: Bool {
+        enabledLock.lock()
+        defer { enabledLock.unlock() }
+        return appBlocked
+    }
+
+    /// Pure decision for early event passthrough in `keyboardCallback` when current app is blocked.
+    static func shouldPassthroughForAppBlocked(isAppBlocked: Bool, isRecordingShortcut: Bool) -> Bool {
+        isAppBlocked && !isRecordingShortcut
     }
 
     /// Set whether to skip w→ư shortcut in Telex mode
@@ -1213,6 +1263,14 @@ struct ModifierChordTracker {
             invalidated = true
         }
     }
+
+    /// Reset tracked chord state when crossing a blocked-app boundary.
+    /// If modifiers are already held at the boundary, invalidates the in-flight chord
+    /// until all modifiers are released.
+    mutating func reset(modifiersHeld mods: CGEventFlags = []) {
+        peak = []
+        invalidated = !mods.isEmpty
+    }
 }
 
 // MARK: - Keyboard Callback
@@ -1235,6 +1293,21 @@ private var secondaryShortcutObserver: NSObjectProtocol?
 private var skipWordRestoreAfterClick = false
 /// Track Control key state to detect keydown for buffer clearing (Issue #150)
 private var wasControlPressed = false
+
+/// Reset modifier shortcut tracking when `appBlocked` flips so chords started or
+/// released inside a blocked app cannot fire in another app.
+private func resetModifierTrackingState() {
+    let currentMods = CGEventSource.flagsState(.combinedSessionState).intersection(kModifierMask)
+    let reset = {
+        modifierChord.reset(modifiersHeld: currentMods)
+        wasControlPressed = currentMods.contains(.maskControl)
+    }
+    if Thread.isMainThread {
+        reset()
+    } else {
+        DispatchQueue.main.async(execute: reset)
+    }
+}
 
 // MARK: - Word Restore Support
 
@@ -1424,12 +1497,6 @@ private func keyboardCallback(
         return Unmanaged.passUnretained(event)
     }
 
-    // Special panel app detection: AXObserver handles Raycast, but Spotlight
-    // doesn't fire AX notifications. Use lightweight sync check on first keyDown.
-    if type == .keyDown && AppState.shared.perAppModeEnabled {
-        PerAppModeManager.shared.checkSpotlightOnce()
-    }
-
     let flags = event.flags
 
     // MARK: Shortcut Recording Mode
@@ -1498,6 +1565,18 @@ private func keyboardCallback(
             return nil
         }
 
+        return Unmanaged.passUnretained(event)
+    }
+
+    // Special panel app detection: AXObserver handles Raycast, but Spotlight
+    // doesn't fire AX notifications. Use lightweight sync check on first keyDown.
+    if type == .keyDown && (AppState.shared.perAppModeEnabled || !AppState.shared.disabledApps.isEmpty) {
+        PerAppModeManager.shared.checkSpotlightOnce()
+    }
+
+    // Disabled app gate: pass every key through untouched (including abbreviations,
+    // restore shortcut, and toggle shortcut). Global OFF still uses normal processing below.
+    if RustBridge.shouldPassthroughForAppBlocked(isAppBlocked: RustBridge.isAppBlocked, isRecordingShortcut: isRecordingShortcut) {
         return Unmanaged.passUnretained(event)
     }
 
@@ -1873,10 +1952,8 @@ private func detectMethod() -> (InjectionMethod, (UInt32, UInt32, UInt32)) {
 
         // Get owning app's bundle ID (works for Spotlight overlay)
         var pid: pid_t = 0
-        if AXUIElementGetPid(axEl, &pid) == .success {
-            if let app = NSRunningApplication(processIdentifier: pid) {
-                bundleId = app.bundleIdentifier
-            }
+        if AXUIElementGetPid(axEl, &pid) == .success, let app = NSRunningApplication(processIdentifier: pid) {
+            bundleId = app.bundleIdentifier
         }
     }
     if Log.isEnabled {
@@ -1893,7 +1970,7 @@ private func detectMethod() -> (InjectionMethod, (UInt32, UInt32, UInt32)) {
 
     guard let bundleId else { return (.fast, (200, 800, 500)) }
 
-    /// Helper to cache and return result (only logs when method+app changes)
+    // Helper to cache and return result (only logs when method+app changes)
     func cached(_ m: InjectionMethod, _ d: (UInt32, UInt32, UInt32), _ methodName: String) -> (InjectionMethod, (UInt32, UInt32, UInt32)) {
         // Store base detection result (before overrides) for UI hint
         DetectionCache.setDetectedDefault(for: bundleId, value: (method: "\(m)", delays: d))
@@ -2180,12 +2257,16 @@ private class FocusChangeObserver {
                 {
                     // When special panel app window is destroyed (closed), switch to actual frontmost app
                     if notification == kAXUIElementDestroyedNotification as CFString {
-                        if let frontmost = NSWorkspace.shared.frontmostApplication,
-                           let frontBundleId = frontmost.bundleIdentifier,
-                           frontBundleId != bundleId
-                        {
-                            Log.info("AX: panel close → \(frontBundleId)")
-                            PerAppModeManager.shared.handlePanelClosed(previousApp: frontBundleId)
+                        if let frontmost = NSWorkspace.shared.frontmostApplication {
+                            if let frontBundleId = frontmost.bundleIdentifier, !frontBundleId.isEmpty {
+                                if frontBundleId != bundleId {
+                                    Log.info("AX: panel close → \(frontBundleId)")
+                                    PerAppModeManager.shared.handlePanelClosed(previousApp: frontBundleId)
+                                }
+                            } else {
+                                Log.info("AX: panel close → nil")
+                                PerAppModeManager.shared.handleAppSwitchToUnknownApp()
+                            }
                         }
                     } else {
                         // Panel focused - handle as app switch
@@ -2223,19 +2304,111 @@ private class FocusChangeObserver {
     }
 }
 
+// MARK: - Per-App Policy & Active App Tracking
+
+enum PerAppEffectiveAction: Equatable {
+    case appDisabled
+    case profileOverride(Bool)
+    case restoreRemembered(Bool)
+    case saveCurrentAsRemembered
+    case useGlobalState
+}
+
+enum PerAppEnabledPolicy {
+    /// Enforce priority: disabledApps > advanced profile (Bật/Tắt) > remembered per-app mode > global state.
+    static func resolve(
+        isDisabledApp: Bool,
+        advancedMode: Bool,
+        profileEnabledState: Int?,
+        perAppModeEnabled: Bool,
+        rememberedMode: Bool?
+    ) -> PerAppEffectiveAction {
+        if isDisabledApp {
+            return .appDisabled
+        }
+        if advancedMode, let state = profileEnabledState, state != 0 {
+            return .profileOverride(state > 0)
+        }
+        if perAppModeEnabled {
+            if let remembered = rememberedMode {
+                return .restoreRemembered(remembered)
+            }
+            return .saveCurrentAsRemembered
+        }
+        return .useGlobalState
+    }
+}
+
+struct ActiveAppTracker: Equatable {
+    enum State: Equatable {
+        case untracked
+        case bundle(String)
+        case unknown
+    }
+
+    private(set) var state: State = .untracked
+
+    var currentBundleId: String? {
+        if case let .bundle(id) = state {
+            return id
+        }
+        return nil
+    }
+
+    mutating func activate(bundleId: String?) {
+        if let bundleId, !bundleId.isEmpty {
+            state = .bundle(bundleId)
+        } else {
+            state = .unknown
+        }
+    }
+
+    /// Unified active app identifier used for both activation and refresh paths.
+    /// Keeps active panel apps intact, returns nil when foreground process lacks a bundle ID,
+    /// and only falls back to `frontmostFallback` while untracked.
+    func resolvedBundleId(frontmostFallback: () -> String?) -> String? {
+        switch state {
+        case let .bundle(id):
+            return id
+        case .unknown:
+            return nil
+        case .untracked:
+            if let fallback = frontmostFallback(), !fallback.isEmpty {
+                return fallback
+            }
+            return nil
+        }
+    }
+}
+
 // MARK: - Per-App Mode Manager
 
 class PerAppModeManager {
     static let shared = PerAppModeManager()
 
-    private var currentBundleId: String?
+    private var activeApp = ActiveAppTracker()
     private var observer: NSObjectProtocol?
 
     private init() {}
 
+    static func shouldCheckSpotlight(
+        perAppModeEnabled: Bool,
+        hasDisabledApps: Bool,
+        advancedMode: Bool,
+        disablePanelDetection: Bool
+    ) -> Bool {
+        guard !(advancedMode && disablePanelDetection) else { return false }
+        return perAppModeEnabled || hasDisabledApps
+    }
+
     /// Get the current frontmost app bundle ID (includes special panel apps like Spotlight)
     func getCurrentBundleId() -> String? {
-        currentBundleId
+        activeApp.currentBundleId
+    }
+
+    /// Unified active app bundle ID for activation, per-app saves, and disabled-app refresh.
+    func activeBundleId() -> String? {
+        activeApp.resolvedBundleId { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
     }
 
     /// Start observing frontmost app changes
@@ -2247,26 +2420,30 @@ class PerAppModeManager {
             object: nil,
             queue: .main
         ) { [weak self] notification in
-            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  let bundleId = app.bundleIdentifier else { return }
-            SpecialPanelAppDetector.updateLastFrontMostApp(bundleId)
-            SpecialPanelAppDetector.invalidateCache()
-            self?.handleAppSwitch(bundleId)
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            if let bundleId = app.bundleIdentifier, !bundleId.isEmpty {
+                SpecialPanelAppDetector.updateLastFrontMostApp(bundleId)
+                SpecialPanelAppDetector.invalidateCache()
+                self?.handleAppSwitch(bundleId)
+            } else {
+                SpecialPanelAppDetector.updateLastFrontMostApp("")
+                SpecialPanelAppDetector.invalidateCache()
+                self?.handleAppSwitchToUnknownApp()
+            }
         }
 
         // Start event-driven detection for special panel apps (Spotlight, Raycast)
         FocusChangeObserver.shared.start()
 
-        // Handle initial app state if per-app mode is enabled
-        guard AppState.shared.perAppModeEnabled,
-              let bundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return }
-
-        currentBundleId = bundleId
-        if AppState.shared.hasPerAppMode(bundleId: bundleId) {
-            restorePerAppMode(for: bundleId)
-        } else {
-            AppState.shared.savePerAppMode(bundleId: bundleId, enabled: AppState.shared.isEnabled)
+        // Handle initial frontmost app state (disabled apps apply regardless of per-app mode)
+        guard let bundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, !bundleId.isEmpty else {
+            activeApp.activate(bundleId: nil)
+            AppState.shared.applyAppBlockedState(for: nil, blocked: false)
+            return
         }
+
+        activeApp.activate(bundleId: bundleId)
+        applyModePolicy(for: bundleId, allowSaveNewApp: true)
     }
 
     /// Stop observing
@@ -2287,15 +2464,12 @@ class PerAppModeManager {
     }
 
     /// Called when a special panel app (Spotlight, Raycast) closes.
-    /// Resets currentBundleId to the previous app so next open triggers proper mode restore.
+    /// Resets active app to the previous app so next open triggers proper mode restore.
     func handlePanelClosed(previousApp: String) {
         // Reset to previous app - this ensures next panel open will trigger handleAppSwitch
-        currentBundleId = previousApp
+        activeApp.activate(bundleId: previousApp)
         spotlightChecked = false
-        DetectionCache.activeProfile = AppState.shared.advancedMode ? AppState.shared.perAppProfiles[previousApp] : nil
-        // Same order as handleAppSwitch: profile first, then per-app mode
-        AppState.shared.applyPerAppProfile(bundleId: previousApp)
-        restorePerAppMode(for: previousApp)
+        applyModePolicy(for: previousApp, allowSaveNewApp: false)
     }
 
     /// Lightweight check for Spotlight only - called on first keystroke.
@@ -2304,8 +2478,12 @@ class PerAppModeManager {
     private var spotlightChecked = false
 
     func checkSpotlightOnce() {
-        // Skip if panel detection is disabled (advanced setting)
-        guard !(AppState.shared.advancedMode && AppState.shared.disablePanelDetection) else { return }
+        guard Self.shouldCheckSpotlight(
+            perAppModeEnabled: AppState.shared.perAppModeEnabled,
+            hasDisabledApps: !AppState.shared.disabledApps.isEmpty,
+            advancedMode: AppState.shared.advancedMode,
+            disablePanelDetection: AppState.shared.disablePanelDetection
+        ) else { return }
         // Skip if already checked in this session
         guard !spotlightChecked else { return }
         spotlightChecked = true
@@ -2324,60 +2502,133 @@ class PerAppModeManager {
               let bundleId = app.bundleIdentifier,
               SpecialPanelAppDetector.isSpotlight(bundleId) else { return }
 
-        // Spotlight is active - handle app switch
+        // Spotlight is active - handle app switch synchronously (event tap runs on main run loop).
         Log.info("AX: spotlight sync")
         SpecialPanelAppDetector.updateLastFrontMostApp(bundleId)
         SpecialPanelAppDetector.invalidateCache()
-        // This fallback runs inside the event-tap callback. Keep the synchronous
-        // Secure Input query off that latency-sensitive path.
+        // Keep synchronous Secure Input IPC and AppKit display-name lookup off the event-tap callback.
         DispatchQueue.main.async {
             KeyboardHookManager.shared.refreshSecureInputState()
         }
-        handleAppSwitch(bundleId, refreshSecureInput: false)
+        handleAppSwitch(bundleId, refreshSecureInput: false, deferAppNameLookup: true)
     }
 
-    private func handleAppSwitch(_ bundleId: String, refreshSecureInput: Bool = true) {
+    private func handleAppSwitch(_ bundleId: String, refreshSecureInput: Bool = true, deferAppNameLookup: Bool = false) {
         if refreshSecureInput {
             KeyboardHookManager.shared.refreshSecureInputState()
         }
-        guard bundleId != currentBundleId else { return }
-        Log.info("App: \(currentBundleId ?? "nil") → \(bundleId)")
+        guard activeApp.state != .bundle(bundleId) else { return }
+        Log.info("App: \(activeApp.currentBundleId ?? "nil") → \(bundleId)")
 
         // Reset spotlightChecked when leaving any app (for next Spotlight detection)
         spotlightChecked = false
-        currentBundleId = bundleId
+        activeApp.activate(bundleId: bundleId)
 
         Log.refresh() // Re-check debug log file existence on app switch
         RustBridge.clearBuffer()
         clearDetectionCache() // Clear injection method cache on app switch
 
-        // Snapshot per-app profile for keystroke hot path (thread-safe read)
-        DetectionCache.activeProfile = AppState.shared.advancedMode ? AppState.shared.perAppProfiles[bundleId] : nil
-
-        // Update auto-capitalize state for new app (handles per-app exclusion)
         AppState.shared.updateAutoCapitalizeEngine()
+        applyModePolicy(for: bundleId, allowSaveNewApp: true, deferAppNameLookup: deferAppNameLookup)
+    }
 
-        // Apply per-app profile override (enabled/method).
-        // IMPORTANT: Must run BEFORE restorePerAppMode — profile may disable GN,
-        // and restorePerAppMode's guard checks profile.enabledState to avoid re-enabling.
-        AppState.shared.applyPerAppProfile(bundleId: bundleId)
+    /// Handle activation of a foreground process that has no bundle identifier.
+    /// Clears the previous app ID, unblocks the engine, and restores any active profile override.
+    func handleAppSwitchToUnknownApp(refreshSecureInput: Bool = true) {
+        if refreshSecureInput {
+            KeyboardHookManager.shared.refreshSecureInputState()
+        }
+        guard activeApp.state != .unknown || AppState.shared.isCurrentAppDisabled else { return }
+        Log.info("App: \(activeApp.currentBundleId ?? "nil") → nil")
 
-        guard AppState.shared.perAppModeEnabled else { return }
+        spotlightChecked = false
+        activeApp.activate(bundleId: nil)
 
-        if AppState.shared.hasPerAppMode(bundleId: bundleId) {
-            restorePerAppMode(for: bundleId)
+        Log.refresh()
+        RustBridge.clearBuffer()
+        clearDetectionCache()
+
+        AppState.shared.updateAutoCapitalizeEngine()
+        AppState.shared.restoreProfileDefaults()
+        AppState.shared.applyAppBlockedState(for: nil, blocked: false)
+    }
+
+    /// Recalculate disabled-app gate immediately when `disabledApps` changes (from menu or Settings).
+    /// Uses the same active app identifier as activation (preserving active panel apps).
+    func refreshDisabledStateForCurrentApp() {
+        guard let bundleId = activeBundleId(), !bundleId.isEmpty else {
+            AppState.shared.applyAppBlockedState(for: nil, blocked: false)
+            return
+        }
+
+        if AppState.shared.isAppDisabled(bundleId) {
+            DetectionCache.activeProfile = nil
+            AppState.shared.applyAppBlockedState(for: bundleId, blocked: true)
+            return
+        }
+
+        // If transitioning from disabled → enabled for the active app, re-apply mode policy
+        // (respecting profile > remembered > global) before unblocking.
+        if AppState.shared.isCurrentAppDisabled {
+            applyModePolicy(for: bundleId, allowSaveNewApp: true)
         } else {
-            // New app: save current state so it will be remembered next time
-            AppState.shared.savePerAppMode(bundleId: bundleId, enabled: AppState.shared.isEnabled)
+            AppState.shared.applyAppBlockedState(for: bundleId, blocked: false)
+        }
+    }
+
+    private func applyModePolicy(for bundleId: String, allowSaveNewApp: Bool, deferAppNameLookup: Bool = false) {
+        let state = AppState.shared
+        let profile = state.advancedMode ? state.perAppProfiles[bundleId] : nil
+        let remembered: Bool? = state.perAppModeEnabled && state.hasPerAppMode(bundleId: bundleId)
+            ? state.getPerAppMode(bundleId: bundleId)
+            : nil
+
+        let action = PerAppEnabledPolicy.resolve(
+            isDisabledApp: state.isAppDisabled(bundleId),
+            advancedMode: state.advancedMode,
+            profileEnabledState: profile?.enabledState,
+            perAppModeEnabled: state.perAppModeEnabled,
+            rememberedMode: remembered
+        )
+
+        switch action {
+        case .appDisabled:
+            DetectionCache.activeProfile = nil
+            state.applyAppBlockedState(for: bundleId, blocked: true, deferNameResolution: deferAppNameLookup)
+
+        case .profileOverride:
+            DetectionCache.activeProfile = profile
+            state.applyPerAppProfile(bundleId: bundleId)
+            state.applyAppBlockedState(for: bundleId, blocked: false)
+
+        case .restoreRemembered:
+            DetectionCache.activeProfile = profile
+            state.clearProfileOverrideWithoutRestoringEngine()
+            restorePerAppMode(for: bundleId)
+            state.applyAppBlockedState(for: bundleId, blocked: false)
+
+        case .saveCurrentAsRemembered:
+            DetectionCache.activeProfile = profile
+            state.applyPerAppProfile(bundleId: bundleId)
+            if allowSaveNewApp {
+                state.savePerAppMode(bundleId: bundleId, enabled: state.isEnabled)
+            }
+            state.applyAppBlockedState(for: bundleId, blocked: false)
+
+        case .useGlobalState:
+            DetectionCache.activeProfile = profile
+            state.applyPerAppProfile(bundleId: bundleId)
+            state.applyAppBlockedState(for: bundleId, blocked: false)
         }
     }
 
     /// Restore per-app mode for a bundle ID and update UI
     private func restorePerAppMode(for bundleId: String) {
-        // Skip if per-app profile has disabled GN — applyPerAppProfile handles it
+        guard !AppState.shared.isAppDisabled(bundleId) else { return }
+        // Skip if per-app profile has explicit override (Bật/Tắt) — applyPerAppProfile handles it
         if AppState.shared.advancedMode,
            let profile = AppState.shared.perAppProfiles[bundleId],
-           profile.enabledState == -1
+           profile.enabledState != 0
         {
             return
         }

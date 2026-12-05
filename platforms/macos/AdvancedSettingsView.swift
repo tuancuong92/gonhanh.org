@@ -195,7 +195,6 @@ struct PerAppProfileRow: View {
                 profilePicker("Bật Gõ Nhanh", selection: enabledBinding, width: 80) {
                     Text("Tự động").tag(0)
                     Text("Bật").tag(1)
-                    Text("Tắt").tag(-1)
                 }
                 profilePicker("Kiểu Inject", selection: injectionBinding, width: 110) {
                     ForEach(InjectionOverride.allCases, id: \.rawValue) { Text($0.name).tag($0.rawValue) }
@@ -220,7 +219,7 @@ struct PerAppProfileRow: View {
 
     private var enabledBinding: Binding<Int> {
         Binding(
-            get: { config.enabledState },
+            get: { config.enabledState == 1 ? 1 : 0 },
             set: { v in var c = config; c.enabledState = v; onChange(c) }
         )
     }

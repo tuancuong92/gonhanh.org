@@ -64,9 +64,7 @@ class AppState: ObservableObject {
             if perAppModeEnabled {
                 // Per-app mode: only save per-app state, don't update global
                 // Global state stays as "default" for new apps
-                if let bundleId = PerAppModeManager.shared.getCurrentBundleId() {
-                    savePerAppMode(bundleId: bundleId, enabled: isEnabled)
-                } else if let bundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
+                if let bundleId = PerAppModeManager.shared.activeBundleId(), !isAppDisabled(bundleId) {
                     savePerAppMode(bundleId: bundleId, enabled: isEnabled)
                 }
             } else {
@@ -79,6 +77,10 @@ class AppState: ObservableObject {
     @Published private(set) var isSecureInputBlocked = false
     /// App reported by macOS as holding Secure Input; nil when unknown or not blocked.
     @Published private(set) var secureInputHolderName: String?
+    /// Whether the currently active app is in `disabledApps` (engine gated off without changing `isEnabled`).
+    @Published private(set) var isCurrentAppDisabled = false
+    /// Display name of the currently active disabled app; nil when not disabled.
+    @Published private(set) var currentDisabledAppName: String?
 
     var shouldShowSecureInputWarning: Bool {
         SecureInputPresentation.shouldShow(
@@ -157,6 +159,15 @@ class AppState: ObservableObject {
             let array = Array(autoCapitalizeExcludedApps)
             UserDefaults.standard.set(array, forKey: SettingsKey.autoCapitalizeExcludedApps)
             updateAutoCapitalizeEngine()
+        }
+    }
+
+    /// Bundle IDs where Gõ Nhanh is always disabled.
+    @Published var disabledApps: Set<String> = [] {
+        didSet {
+            UserDefaults.standard.set(Array(disabledApps), forKey: SettingsKey.disabledApps)
+            guard !isSilentUpdate else { return }
+            PerAppModeManager.shared.refreshDisabledStateForCurrentApp()
         }
     }
 
@@ -281,14 +292,32 @@ class AppState: ObservableObject {
         disablePanelDetection = defaults.bool(forKey: SettingsKey.disablePanelDetection)
         restartOnClose = defaults.bool(forKey: SettingsKey.restartOnClose)
         // Silent load: prevent didSet from calling KeyboardHookManager.restart()
-        // during init, which would recursively access AppState.shared and crash.
+        // or PerAppModeManager.shared during init, which would recursively access AppState.shared and crash.
         isSilentUpdate = true
         sessionTapMode = defaults.bool(forKey: SettingsKey.sessionTapMode)
+        if let disabled = defaults.stringArray(forKey: SettingsKey.disabledApps) {
+            disabledApps = Set(disabled.filter { !Self.isOwnApp($0) })
+        }
         isSilentUpdate = false
         if let data = defaults.data(forKey: SettingsKey.perAppProfiles),
            let profiles = try? JSONDecoder().decode([String: PerAppConfig].self, from: data)
         {
             perAppProfiles = profiles
+        }
+
+        // One-time migration: move legacy per-app profiles with enabledState == -1 to disabledApps
+        if !defaults.bool(forKey: SettingsKey.disabledAppsMigrated) {
+            let result = DisabledAppsMigration.migrate(
+                profiles: perAppProfiles,
+                disabledApps: disabledApps
+            )
+            if result.migratedCount > 0 {
+                isSilentUpdate = true
+                disabledApps = result.disabledApps
+                isSilentUpdate = false
+                perAppProfiles = result.profiles
+            }
+            defaults.set(true, forKey: SettingsKey.disabledAppsMigrated)
         }
 
         // Sync settings to Rust engine
@@ -316,8 +345,7 @@ class AppState: ObservableObject {
 
     /// Update auto-capitalize engine state based on global setting and current app exclusion
     func updateAutoCapitalizeEngine() {
-        let currentBundleId = PerAppModeManager.shared.getCurrentBundleId()
-            ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let currentBundleId = PerAppModeManager.shared.activeBundleId()
         let isExcluded = currentBundleId.map { autoCapitalizeExcludedApps.contains($0) } ?? false
         RustBridge.setAutoCapitalize(autoCapitalize && !isExcluded)
     }
@@ -335,6 +363,116 @@ class AppState: ObservableObject {
     /// Remove an app from auto-capitalize exclusion list
     func includeAppInAutoCapitalize(_ bundleId: String) {
         autoCapitalizeExcludedApps.remove(bundleId)
+    }
+
+    // MARK: - Disabled Apps
+
+    /// Check whether a bundle ID belongs to Gõ Nhanh itself (never blocked).
+    static func isOwnApp(_ bundleId: String) -> Bool {
+        guard let ownId = Bundle.main.bundleIdentifier else { return false }
+        return bundleId == ownId
+    }
+
+    /// Resolve a user-facing app name for a bundle ID.
+    static func displayName(for bundleId: String) -> String {
+        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first,
+           let name = running.localizedName, !name.isEmpty
+        {
+            return name
+        }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+            let name = FileManager.default.displayName(atPath: url.path)
+            return name.hasSuffix(".app") ? String(name.dropLast(4)) : name
+        }
+        return bundleId
+    }
+
+    func isAppDisabled(_ bundleId: String) -> Bool {
+        guard !Self.isOwnApp(bundleId) else { return false }
+        return disabledApps.contains(bundleId)
+    }
+
+    func disableApp(_ bundleId: String) {
+        guard !bundleId.isEmpty, !Self.isOwnApp(bundleId) else { return }
+        disabledApps.insert(bundleId)
+    }
+
+    func enableApp(_ bundleId: String) {
+        disabledApps.remove(bundleId)
+    }
+
+    func toggleAppDisabled(_ bundleId: String) {
+        guard !bundleId.isEmpty, !Self.isOwnApp(bundleId) else { return }
+        if disabledApps.contains(bundleId) {
+            enableApp(bundleId)
+        } else {
+            disableApp(bundleId)
+        }
+    }
+
+    /// Apply engine block gate and sync UI state for the given active bundle ID.
+    /// Set `deferNameResolution` when called from the event-tap callback to keep AppKit
+    /// `NSWorkspace`/`FileManager` lookups off the latency-sensitive keystroke path.
+    func applyAppBlockedState(for bundleId: String?, blocked: Bool, deferNameResolution: Bool = false) {
+        RustBridge.setAppBlocked(blocked)
+
+        if !blocked {
+            let clearUI = {
+                if self.currentDisabledAppName != nil {
+                    self.currentDisabledAppName = nil
+                }
+                if self.isCurrentAppDisabled {
+                    self.isCurrentAppDisabled = false
+                }
+            }
+            if Thread.isMainThread {
+                clearUI()
+            } else {
+                DispatchQueue.main.async(execute: clearUI)
+            }
+            return
+        }
+
+        if deferNameResolution, let bundleId {
+            let markBlocked = {
+                if self.currentDisabledAppName != nil {
+                    self.currentDisabledAppName = nil
+                }
+                if !self.isCurrentAppDisabled {
+                    self.isCurrentAppDisabled = true
+                }
+            }
+            if Thread.isMainThread {
+                markBlocked()
+            } else {
+                DispatchQueue.main.async(execute: markBlocked)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self,
+                      isCurrentAppDisabled,
+                      PerAppModeManager.shared.activeBundleId() == bundleId else { return }
+                let appName = Self.displayName(for: bundleId)
+                if currentDisabledAppName != appName {
+                    currentDisabledAppName = appName
+                }
+            }
+            return
+        }
+
+        let appName = bundleId.map { Self.displayName(for: $0) }
+        let updateUI = {
+            if self.currentDisabledAppName != appName {
+                self.currentDisabledAppName = appName
+            }
+            if !self.isCurrentAppDisabled {
+                self.isCurrentAppDisabled = true
+            }
+        }
+        if Thread.isMainThread {
+            updateUI()
+        } else {
+            DispatchQueue.main.async(execute: updateUI)
+        }
     }
 
     /// Track global enabled state before per-app profile override, so we can restore on app switch
@@ -379,13 +517,20 @@ class AppState: ObservableObject {
         }
     }
 
-    private func restoreProfileDefaults() {
+    func restoreProfileDefaults() {
         if profileSavedEnabled != nil {
             profileSavedEnabled = nil
             let ground = UserDefaults.standard.bool(forKey: SettingsKey.enabled)
             RustBridge.setEnabled(ground)
             setEnabledSilently(ground)
         }
+    }
+
+    /// Clear saved pre-profile override state without bouncing engine enabled state
+    /// (used when another mode such as remembered per-app state is taking over immediately).
+    func clearProfileOverrideWithoutRestoringEngine() {
+        guard profileSavedEnabled != nil else { return }
+        profileSavedEnabled = nil
     }
 
     private func loadShortcuts() {
@@ -531,6 +676,7 @@ class AppState: ObservableObject {
     }
 
     func toggle() {
+        guard !isCurrentAppDisabled else { return }
         isEnabled.toggle()
     }
 
@@ -1084,6 +1230,9 @@ struct SettingsPageView: View {
                 SettingsToggleRow("Âm thanh khi bật/tắt", isOn: $appState.soundEnabled)
             }
             .cardBackground()
+
+            // Tắt Gõ Nhanh cho ứng dụng
+            DisabledAppsSection(appState: appState)
 
             // Hệ thống
             VStack(spacing: 0) {

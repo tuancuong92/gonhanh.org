@@ -26,6 +26,7 @@ struct AppIconView: View {
 
 struct AppPickerSheet: View {
     let existingBundleIds: Set<String>
+    var subtitle: String = "Chọn app để tuỳ chỉnh"
     let onAdd: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var searchText = ""
@@ -59,7 +60,7 @@ struct AppPickerSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            SheetHeader("Thêm ứng dụng", subtitle: "Chọn app để tuỳ chỉnh")
+            SheetHeader("Thêm ứng dụng", subtitle: subtitle)
             Divider()
 
             HStack(spacing: 8) {

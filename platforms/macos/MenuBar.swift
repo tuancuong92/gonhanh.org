@@ -10,8 +10,11 @@ extension Notification.Name {
 
 // MARK: - Menu Bar Controller
 
-class MenuBarController: NSObject, NSWindowDelegate {
+class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
+    private var toggleAppMenuItem: NSMenuItem!
+    private var toggleAppSeparator: NSMenuItem!
+    private var menuTargetBundleId: String?
     private var updateMenuItem: NSMenuItem!
     private var stateObserver: NSObjectProtocol?
 
@@ -93,6 +96,15 @@ class MenuBarController: NSObject, NSWindowDelegate {
                 self?.updateMenu()
             }
             .store(in: &cancellables)
+
+        appState.$isCurrentAppDisabled
+            .combineLatest(appState.$currentDisabledAppName)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _, _ in
+                self?.updateStatusButton()
+                self?.updateMenu()
+            }
+            .store(in: &cancellables)
     }
 
     @objc private func handleShowSettingsPage() {
@@ -101,6 +113,17 @@ class MenuBarController: NSObject, NSWindowDelegate {
 
     private func setupMenu() {
         let menu = NSMenu()
+        menu.delegate = self
+
+        // Index 0: Toggle disable for frontmost app (updated dynamically in menuNeedsUpdate)
+        toggleAppMenuItem = NSMenuItem(title: "", action: #selector(handleToggleCurrentAppDisabled), keyEquivalent: "")
+        toggleAppMenuItem.target = self
+        toggleAppMenuItem.isHidden = true
+        menu.addItem(toggleAppMenuItem)
+
+        toggleAppSeparator = .separator()
+        toggleAppSeparator.isHidden = true
+        menu.addItem(toggleAppSeparator)
 
         // Header with toggle
         let header = NSMenuItem()
@@ -152,8 +175,64 @@ class MenuBarController: NSObject, NSWindowDelegate {
             }
             return "Tạm dừng · Secure Input"
         }
+        if appState.isCurrentAppDisabled {
+            if let appName = appState.currentDisabledAppName, !appName.isEmpty {
+                return "Đã tắt cho \(appName)"
+            }
+            return "Đã tắt cho ứng dụng này"
+        }
         let mode = appState.isEnabled ? appState.currentMethod.name : "Đã tắt"
         return "\(mode) · \(appState.toggleShortcut.displayParts.joined())"
+    }
+
+    // MARK: - NSMenuDelegate
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === statusItem.menu else { return }
+        updateToggleAppMenuItem()
+        updateMenu()
+    }
+
+    private func updateToggleAppMenuItem() {
+        guard let frontmost = NSWorkspace.shared.frontmostApplication,
+              let bundleId = frontmost.bundleIdentifier,
+              !AppState.isOwnApp(bundleId)
+        else {
+            menuTargetBundleId = nil
+            toggleAppMenuItem.isHidden = true
+            toggleAppSeparator.isHidden = true
+            return
+        }
+
+        menuTargetBundleId = bundleId
+        let appName = frontmost.localizedName
+            ?? bundleId.components(separatedBy: ".").last
+            ?? bundleId
+        let isDisabled = appState.isAppDisabled(bundleId)
+        toggleAppMenuItem.title = isDisabled
+            ? "Bật lại Gõ Nhanh cho \(appName)"
+            : "Tắt Gõ Nhanh cho \(appName)"
+        toggleAppMenuItem.image = appMenuIcon(for: frontmost, bundleId: bundleId)
+        toggleAppMenuItem.isHidden = false
+        toggleAppSeparator.isHidden = false
+    }
+
+    private func appMenuIcon(for app: NSRunningApplication, bundleId: String) -> NSImage? {
+        let rawIcon: NSImage? = if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+            NSWorkspace.shared.icon(forFile: url.path)
+        } else {
+            app.icon
+        }
+        guard let rawIcon else { return nil }
+        // Copy before resizing so we don't mutate NSWorkspace's shared icon instance
+        let icon = (rawIcon.copy() as? NSImage) ?? rawIcon
+        icon.size = NSSize(width: 16, height: 16)
+        return icon
+    }
+
+    @objc private func handleToggleCurrentAppDisabled() {
+        guard let bundleId = menuTargetBundleId else { return }
+        appState.toggleAppDisabled(bundleId)
     }
 
     /// Header: icon + bold title + subtitle on left, toggle switch on right
@@ -289,17 +368,18 @@ class MenuBarController: NSObject, NSWindowDelegate {
             button.title = ""
 
             let isSecureInputBlocked = appState.shouldShowSecureInputWarning
-            if isSecureInputBlocked {
+            let observer = InputSourceObserver.shared
+            let iconState = StatusBarIconPresentation.iconState(
+                showSecureInputWarning: isSecureInputBlocked,
+                isCurrentAppDisabled: appState.isCurrentAppDisabled,
+                inputSourceAllowed: observer.isAllowedInputSource,
+                inputSourceDisplayChar: observer.currentDisplayChar,
+                isEnabled: appState.isEnabled
+            )
+            switch iconState {
+            case .secureInput:
                 button.image = secureInputIcon
-            } else {
-                let observer = InputSourceObserver.shared
-                let text: String = if observer.isAllowedInputSource {
-                    // ABC keyboard: show V (enabled) or E (disabled)
-                    appState.isEnabled ? "V" : "E"
-                } else {
-                    // Non-ABC keyboard: show input source character
-                    observer.currentDisplayChar
-                }
+            case let .text(text):
                 button.image = createStatusIcon(text: text)
             }
             button.toolTip = isSecureInputBlocked
@@ -383,6 +463,7 @@ class MenuBarController: NSObject, NSWindowDelegate {
     // MARK: - Event Handlers
 
     @objc private func handleToggleVietnamese() {
+        guard !appState.isCurrentAppDisabled else { return }
         appState.toggle()
         SoundManager.shared.playToggleSound(enabled: appState.isEnabled)
     }
@@ -582,13 +663,48 @@ struct MenuBarToggle: View {
 
     var body: some View {
         Toggle("", isOn: Binding(
-            get: { appState.isEnabled },
+            get: { !appState.isCurrentAppDisabled && appState.isEnabled },
             set: { newValue in
+                guard !appState.isCurrentAppDisabled else { return }
                 appState.isEnabled = newValue
                 SoundManager.shared.playToggleSound(enabled: newValue)
             }
         ))
         .toggleStyle(.switch)
         .labelsHidden()
+        .disabled(appState.isCurrentAppDisabled)
+    }
+}
+
+// MARK: - Status Bar Icon Presentation
+
+enum StatusBarIconState: Equatable {
+    case secureInput
+    case text(String)
+}
+
+enum StatusBarIconPresentation {
+    /// Resolve menubar status icon with priority:
+    /// 1. Secure Input warning (lock icon)
+    /// 2. Current app in disabled list ("E")
+    /// 3. Non-allowed input source display character (e.g. "あ", "中")
+    /// 4. Enabled ("V") or disabled ("E") on allowed input source
+    static func iconState(
+        showSecureInputWarning: Bool,
+        isCurrentAppDisabled: Bool,
+        inputSourceAllowed: Bool,
+        inputSourceDisplayChar: String,
+        isEnabled: Bool
+    ) -> StatusBarIconState {
+        if showSecureInputWarning {
+            return .secureInput
+        }
+        if isCurrentAppDisabled {
+            return .text("E")
+        }
+        if !inputSourceAllowed {
+            return .text(inputSourceDisplayChar)
+        }
+        return .text(isEnabled ? "V" : "E")
     }
 }

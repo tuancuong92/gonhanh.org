@@ -116,3 +116,50 @@ enum InjectionOverride: Int, CaseIterable {
         }
     }
 }
+
+// MARK: - Disabled Apps Migration
+
+struct DisabledAppsMigrationResult: Equatable {
+    let profiles: [String: PerAppConfig]
+    let disabledApps: Set<String>
+    let migratedCount: Int
+}
+
+enum DisabledAppsMigration {
+    /// Migrate legacy per-app profiles with `enabledState == -1` into `disabledApps`.
+    /// Profiles matching default `PerAppConfig()` delay/injection values are removed;
+    /// profiles with custom delay/injection overrides are kept with `enabledState = 0`.
+    /// Own app bundle ID is never added to `disabledApps`.
+    static func migrate(
+        profiles: [String: PerAppConfig],
+        disabledApps: Set<String>,
+        ownBundleId: String? = Bundle.main.bundleIdentifier
+    ) -> DisabledAppsMigrationResult {
+        let defaults = PerAppConfig()
+        var newProfiles = profiles
+        var newDisabledApps = disabledApps
+        var migratedCount = 0
+
+        for (bundleId, profile) in profiles where profile.enabledState == -1 {
+            if bundleId != ownBundleId {
+                newDisabledApps.insert(bundleId)
+            }
+            let hasCustomizations = profile.delayPreset != defaults.delayPreset
+                || profile.injectionOverride != defaults.injectionOverride
+            if hasCustomizations {
+                var updated = profile
+                updated.enabledState = 0
+                newProfiles[bundleId] = updated
+            } else {
+                newProfiles.removeValue(forKey: bundleId)
+            }
+            migratedCount += 1
+        }
+
+        return DisabledAppsMigrationResult(
+            profiles: newProfiles,
+            disabledApps: newDisabledApps,
+            migratedCount: migratedCount
+        )
+    }
+}
