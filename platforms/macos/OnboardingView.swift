@@ -1,19 +1,117 @@
 import SwiftUI
 
+// MARK: - Accessibility Permission
+
+/// Helpers around the macOS Accessibility (TCC) grant.
+///
+/// Ad-hoc signed builds are tied to one exact binary, so after a rebuild or in-place update
+/// System Settings can still show the toggle ON while `AXIsProcessTrusted()` is false.
+enum AccessibilityPermission {
+    private static let settingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+
+    static var isTrusted: Bool {
+        AXIsProcessTrusted()
+    }
+
+    /// Whether the permission was ever observed as granted (or onboarding was completed,
+    /// which implies it), so a `false` from `isTrusted` means "lost" rather than "never given".
+    static var wasGrantedBefore: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.bool(forKey: SettingsKey.permissionGranted)
+            || defaults.bool(forKey: SettingsKey.hasCompletedOnboarding)
+    }
+
+    static func markGranted() {
+        guard !UserDefaults.standard.bool(forKey: SettingsKey.permissionGranted) else { return }
+        UserDefaults.standard.set(true, forKey: SettingsKey.permissionGranted)
+    }
+
+    static func openSettings() {
+        NSWorkspace.shared.open(settingsURL)
+    }
+
+    /// Ask macOS to register (and prompt for) an entry for the current binary.
+    static func requestPrompt() {
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        AXIsProcessTrustedWithOptions(opts)
+    }
+
+    /// Drop the stale TCC entry (`tccutil reset`, no sudo), then register the current binary
+    /// and open the Accessibility pane. `completion(false)` means tccutil failed; the UI then
+    /// falls back to the manual remove/re-add instructions.
+    static func reset(completion: @escaping (Bool) -> Void) {
+        guard let bundleId = Bundle.main.bundleIdentifier else {
+            NSLog("[Permission] missing bundle identifier, cannot reset")
+            finishReset(succeeded: false, completion: completion)
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            task.arguments = ["reset", "Accessibility", bundleId]
+            var succeeded = false
+            do {
+                try task.run()
+                task.waitUntilExit()
+                succeeded = task.terminationStatus == 0
+                if !succeeded {
+                    NSLog("[Permission] tccutil exited with status \(task.terminationStatus)")
+                }
+            } catch {
+                NSLog("[Permission] tccutil failed to run: \(error)")
+            }
+            DispatchQueue.main.async { finishReset(succeeded: succeeded, completion: completion) }
+        }
+    }
+
+    private static func finishReset(succeeded: Bool, completion: (Bool) -> Void) {
+        requestPrompt()
+        openSettings()
+        completion(succeeded)
+    }
+}
+
+extension Notification.Name {
+    static let accessibilityPermissionLost = Notification.Name("accessibilityPermissionLost")
+    static let accessibilityPermissionRestored = Notification.Name("accessibilityPermissionRestored")
+}
+
+// MARK: - Onboarding
+
+enum OnboardingStep {
+    case welcome
+    case permission
+    /// Permission was granted before but is no longer valid (update/rebuild/revoked).
+    case permissionLost
+    case setup
+    /// Permission is granted but the event tap could not be created; a relaunch is needed.
+    case restartNeeded
+}
+
 struct OnboardingView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @State private var step = 0
-    @State private var hasPermission = false
+    @State private var step: OnboardingStep
     @State private var selectedMode: InputMode = .telex
+    @State private var isResetting = false
+    @State private var resetFailed = false
 
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-    private var totalSteps: Int {
-        step >= 10 ? 2 : 3
+
+    init(initialStep: OnboardingStep = .welcome) {
+        _step = State(initialValue: initialStep)
     }
 
-    private var stepIndex: Int {
-        step >= 10 ? step - 10 : step
+    /// Progress dots only for the first-run flow.
+    private var stepIndex: Int? {
+        switch step {
+        case .welcome: 0
+        case .permission: 1
+        case .setup: 2
+        case .permissionLost, .restartNeeded: nil
+        }
     }
+
+    private let totalSteps = 3
 
     var body: some View {
         VStack(spacing: 0) {
@@ -22,16 +120,20 @@ struct OnboardingView: View {
             footer
         }
         .frame(width: 440)
-        .onAppear {
-            hasPermission = AXIsProcessTrusted()
-            if UserDefaults.standard.bool(forKey: SettingsKey.permissionGranted), hasPermission {
-                step = 10
-            }
-        }
         .onReceive(timer) { _ in
-            hasPermission = AXIsProcessTrusted()
-            if step == 1, hasPermission {
-                step = 2
+            switch step {
+            case .permission where AccessibilityPermission.isTrusted:
+                AccessibilityPermission.markGranted()
+                step = .setup
+            case .permissionLost where AccessibilityPermission.isTrusted:
+                AccessibilityPermission.markGranted()
+                // MenuBar restarts the engine and closes this window for returning users.
+                NotificationCenter.default.post(name: .accessibilityPermissionRestored, object: nil)
+                if !UserDefaults.standard.bool(forKey: SettingsKey.hasCompletedOnboarding) {
+                    step = .setup
+                }
+            default:
+                break
             }
         }
     }
@@ -39,27 +141,32 @@ struct OnboardingView: View {
     @ViewBuilder
     private var content: some View {
         switch step {
-        case 0: WelcomeStep()
-        case 1: PermissionStep()
-        case 2: ReadyStep()
-        case 10: SuccessStep()
-        case 11: SetupStep(selectedMode: $selectedMode)
-        default: EmptyView()
+        case .welcome: WelcomeStep()
+        case .permission: PermissionStep(resetFailed: resetFailed)
+        case .permissionLost: PermissionLostStep(resetFailed: resetFailed)
+        case .setup: SetupStep(selectedMode: $selectedMode)
+        case .restartNeeded: RestartStep()
         }
     }
 
     private var footer: some View {
         HStack {
             HStack(spacing: 6) {
-                ForEach(0 ..< totalSteps, id: \.self) { i in
-                    Circle()
-                        .fill(i == stepIndex ? Color.accentColor : Color.secondary.opacity(0.3))
-                        .frame(width: 6, height: 6)
+                if let stepIndex {
+                    ForEach(0 ..< totalSteps, id: \.self) { i in
+                        Circle()
+                            .fill(i == stepIndex ? Color.accentColor : Color.secondary.opacity(0.3))
+                            .frame(width: 6, height: 6)
+                    }
                 }
             }
             Spacer()
-            if step == 1 {
-                Button("Quay lại") { step = 0 }
+            if step == .permission {
+                Button("Quay lại") { step = .welcome }
+            }
+            if step == .permission || step == .permissionLost {
+                Button("Đặt lại quyền") { resetPermission() }
+                    .disabled(isResetting)
             }
             primaryButton
         }
@@ -70,23 +177,22 @@ struct OnboardingView: View {
     @ViewBuilder
     private var primaryButton: some View {
         switch step {
-        case 0: Button("Tiếp tục") { step = 1 }.buttonStyle(.borderedProminent)
-        case 1: Button("Mở Cài đặt") { openSettings() }.buttonStyle(.borderedProminent)
-        case 2: Button("Khởi động lại") { restart() }.buttonStyle(.borderedProminent)
-        case 10: Button("Tiếp tục") { step = 11 }.buttonStyle(.borderedProminent)
-        case 11: Button("Hoàn tất") { finish() }.buttonStyle(.borderedProminent)
-        default: EmptyView()
+        case .welcome: Button("Tiếp tục") { step = .permission }.buttonStyle(.borderedProminent)
+        case .permission, .permissionLost: Button("Mở Cài đặt") { AccessibilityPermission.openSettings() }.buttonStyle(.borderedProminent)
+        case .setup: Button("Hoàn tất") { finish() }.buttonStyle(.borderedProminent)
+        case .restartNeeded: Button("Khởi động lại") { restart() }.buttonStyle(.borderedProminent)
         }
     }
 
-    private func openSettings() {
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    private func resetPermission() {
+        isResetting = true
+        AccessibilityPermission.reset { succeeded in
+            resetFailed = !succeeded
+            isResetting = false
+        }
     }
 
     private func restart() {
-        UserDefaults.standard.set(selectedMode.rawValue, forKey: SettingsKey.method)
-        UserDefaults.standard.set(true, forKey: SettingsKey.permissionGranted)
-        UserDefaults.standard.set(false, forKey: SettingsKey.hasCompletedOnboarding)
         let task = Process()
         task.launchPath = "/bin/sh"
         task.arguments = ["-c", "sleep 0.5 && open \"\(Bundle.main.bundlePath)\""]
@@ -98,8 +204,9 @@ struct OnboardingView: View {
         // Use AppState for method (syncs to UserDefaults + RustBridge automatically)
         AppState.shared.setMethod(selectedMode)
         UserDefaults.standard.set(true, forKey: SettingsKey.hasCompletedOnboarding)
-        NotificationCenter.default.post(name: .onboardingCompleted, object: nil)
+        // Close first: starting the engine may reopen this window on the restart step.
         NSApp.keyWindow?.close()
+        NotificationCenter.default.post(name: .onboardingCompleted, object: nil)
     }
 }
 
@@ -122,6 +229,8 @@ private struct WelcomeStep: View {
 }
 
 private struct PermissionStep: View {
+    let resetFailed: Bool
+
     var body: some View {
         StepLayout {
             Image(systemName: "hand.raised.fill")
@@ -142,11 +251,55 @@ private struct PermissionStep: View {
             .font(.callout)
             .foregroundStyle(.secondary)
             .padding(.top, 4)
+
+            ResetHint(resetFailed: resetFailed)
         }
     }
 }
 
-private struct ReadyStep: View {
+private struct PermissionLostStep: View {
+    let resetFailed: Bool
+
+    var body: some View {
+        StepLayout {
+            Image(systemName: "exclamationmark.shield.fill")
+                .font(.system(size: 40))
+                .foregroundStyle(.orange)
+
+            Text("Quyền Accessibility không còn hiệu lực")
+                .font(.title2.bold())
+                .multilineTextAlignment(.center)
+
+            Text("Sau khi cập nhật hoặc cài lại, macOS không còn nhận quyền đã cấp, dù trong Cài đặt \(AppMetadata.name) vẫn có thể đang bật. Nhấn \"Đặt lại quyền\" rồi bật lại \(AppMetadata.name).")
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .font(.callout)
+
+            ResetHint(resetFailed: resetFailed)
+        }
+    }
+}
+
+/// Manual fallback when "Đặt lại quyền" is not enough (or tccutil failed).
+private struct ResetHint: View {
+    let resetFailed: Bool
+
+    var body: some View {
+        VStack(spacing: 4) {
+            if resetFailed {
+                Text("Không thể đặt lại tự động.")
+                    .foregroundStyle(.red)
+            }
+            Text("Nếu vẫn không được: trong Privacy & Security → Accessibility, chọn \(AppMetadata.name), nhấn \"−\" để xóa, rồi thêm lại bằng \"+\" hoặc bật lại công tắc.")
+                .foregroundStyle(.secondary)
+        }
+        .font(.caption)
+        .multilineTextAlignment(.center)
+        .padding(.top, 4)
+    }
+}
+
+private struct RestartStep: View {
     var body: some View {
         StepLayout {
             Image(systemName: "checkmark.shield.fill")
@@ -156,24 +309,9 @@ private struct ReadyStep: View {
             Text("Đã cấp quyền")
                 .font(.title2.bold())
 
-            Text("Nhấn \"Khởi động lại\" để áp dụng.")
+            Text("Cần khởi động lại \(AppMetadata.name) để áp dụng. Nhấn \"Khởi động lại\".")
                 .foregroundStyle(.secondary)
-        }
-    }
-}
-
-private struct SuccessStep: View {
-    var body: some View {
-        StepLayout {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 48))
-                .foregroundStyle(.green)
-
-            Text("Sẵn sàng hoạt động")
-                .font(.title2.bold())
-
-            Text("\(AppMetadata.name) đã được cấp quyền thành công.")
-                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
         }
     }
 }

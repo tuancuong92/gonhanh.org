@@ -1006,13 +1006,21 @@ class KeyboardHookManager {
         AppState.shared.sessionTapMode || isAccessibilityKeyboardVisible()
     }
 
-    func start() {
-        guard !isRunning else { return }
+    enum StartResult {
+        case started
+        /// Accessibility not granted (or stale). Never prompts here; the onboarding UI owns that.
+        case notTrusted
+        /// Trusted, yet the event tap could not be created. A relaunch usually fixes it.
+        case tapFailed
+    }
 
-        guard AXIsProcessTrusted() else {
-            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-            AXIsProcessTrustedWithOptions(opts)
-            return
+    @discardableResult
+    func start() -> StartResult {
+        guard !isRunning else { return .started }
+
+        guard AccessibilityPermission.isTrusted else {
+            Log.info("hook: Accessibility not granted, event tap not started")
+            return .notTrusted
         }
 
         RustBridge.initialize()
@@ -1042,8 +1050,8 @@ class KeyboardHookManager {
         }
 
         guard let tap else {
-            showAccessibilityAlert()
-            return
+            Log.info("hook: AXIsProcessTrusted but CGEvent.tapCreate returned nil")
+            return .tapFailed
         }
 
         eventTap = tap
@@ -1058,6 +1066,7 @@ class KeyboardHookManager {
             refreshSecureInputState()
             startWatchdog()
         }
+        return .started
     }
 
     /// Periodically verify the event tap is still alive and re-enable it if not.
@@ -1071,6 +1080,14 @@ class KeyboardHookManager {
         watchdogTimer?.invalidate()
         let timer = Timer(timeInterval: SecureInputRefreshPolicy.watchdogInterval, repeats: true) { [weak self] _ in
             guard let self else { return }
+            // The grant can be revoked (or go stale) while running. Stop the tap and tell the UI
+            // once; stop() cancels this timer, so there is no repeat notification.
+            guard AccessibilityPermission.isTrusted else {
+                Log.info("watchdog: Accessibility permission lost, stopping event tap")
+                self.stop()
+                NotificationCenter.default.post(name: .accessibilityPermissionLost, object: nil)
+                return
+            }
             self.refreshSecureInputState()
             // Issue #395: switch tap level when the Accessibility Keyboard panel appears or
             // disappears, so its session-level keystrokes are captured only while it is up.
@@ -1207,20 +1224,6 @@ class KeyboardHookManager {
     func restart() {
         stop()
         start()
-    }
-
-    private func showAccessibilityAlert() {
-        DispatchQueue.main.async {
-            let alert = NSAlert()
-            alert.messageText = "Cần quyền Accessibility"
-            alert.informativeText = "Gõ Nhanh cần quyền Accessibility để gõ tiếng Việt.\n\n1. Mở System Settings > Privacy & Security > Accessibility\n2. Bật Gõ Nhanh\n3. Khởi động lại app"
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Mở System Settings")
-            alert.addButton(withTitle: "Hủy")
-            if alert.runModal() == .alertFirstButtonReturn {
-                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
-            }
-        }
     }
 }
 

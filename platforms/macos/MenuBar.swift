@@ -14,6 +14,7 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var toggleAppMenuItem: NSMenuItem!
     private var toggleAppSeparator: NSMenuItem!
+    private var permissionMenuItem: NSMenuItem!
     private var menuTargetBundleId: String?
     private var updateMenuItem: NSMenuItem!
     private var stateObserver: NSObjectProtocol?
@@ -24,7 +25,10 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private let appState = AppState.shared
     private var cancellables = Set<AnyCancellable>()
     private var pendingRestart: DispatchWorkItem?
+    private var permissionPollTimer: Timer?
+    private var engineServicesStarted = false
     private lazy var secureInputIcon = createSecureInputIcon()
+    private lazy var accessibilityLostIcon = createSecureInputIcon(symbol: "exclamationmark.triangle.fill")
 
     override init() {
         super.init()
@@ -34,8 +38,16 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
         setupNotifications()
         updateStatusButton()
 
-        if UserDefaults.standard.bool(forKey: SettingsKey.hasCompletedOnboarding), AXIsProcessTrusted() {
-            startEngine()
+        let completedOnboarding = UserDefaults.standard.bool(forKey: SettingsKey.hasCompletedOnboarding)
+        let trusted = AccessibilityPermission.isTrusted
+        if completedOnboarding, trusted {
+            handleEngineStart(startEngine())
+        } else if AccessibilityPermission.wasGrantedBefore, !trusted {
+            // Granted before but stale now (update/rebuild): skip Welcome, explain and offer a reset.
+            flagPermissionLost()
+        } else if trusted, UserDefaults.standard.bool(forKey: SettingsKey.permissionGranted) {
+            // Permission already given in an unfinished onboarding: only the mode choice is left.
+            showOnboarding(step: .setup)
         } else {
             showOnboarding()
         }
@@ -48,6 +60,20 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
             self,
             selector: #selector(onboardingDidComplete),
             name: .onboardingCompleted,
+            object: nil
+        )
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handlePermissionLost),
+            name: .accessibilityPermissionLost,
+            object: nil
+        )
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handlePermissionRestored),
+            name: .accessibilityPermissionRestored,
             object: nil
         )
 
@@ -89,6 +115,14 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
             }
             .store(in: &cancellables)
 
+        appState.$isAccessibilityLost
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updateStatusButton()
+                self?.updateMenu()
+            }
+            .store(in: &cancellables)
+
         appState.$isSecureInputBlocked
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -124,6 +158,12 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
         toggleAppSeparator = .separator()
         toggleAppSeparator.isHidden = true
         menu.addItem(toggleAppSeparator)
+
+        // Shown only while Accessibility permission is lost (see updateMenu)
+        permissionMenuItem = NSMenuItem(title: "Cấp lại quyền Accessibility...", action: #selector(showPermissionLost), keyEquivalent: "")
+        permissionMenuItem.target = self
+        permissionMenuItem.isHidden = true
+        menu.addItem(permissionMenuItem)
 
         // Header with toggle
         let header = NSMenuItem()
@@ -169,6 +209,9 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
     }
 
     private var statusSubtitle: String {
+        if appState.isAccessibilityLost {
+            return "Tạm dừng · Mất quyền Accessibility"
+        }
         if appState.shouldShowSecureInputWarning {
             if let holder = appState.secureInputHolderName {
                 return "Tạm dừng · Secure Input (\(holder))"
@@ -290,6 +333,8 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
             headerView.frame.size.width = headerView.fittingSize.width
         }
 
+        permissionMenuItem.isHidden = !appState.isAccessibilityLost
+
         menu.item(withTag: 10)?.state = appState.currentMethod == .telex ? .on : .off
         menu.item(withTag: 11)?.state = appState.currentMethod == .vni ? .on : .off
     }
@@ -332,9 +377,13 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
     }
 
-    private func startEngine() {
+    @discardableResult
+    private func startEngine() -> KeyboardHookManager.StartResult {
         RustBridge.initialize()
-        KeyboardHookManager.shared.start()
+        let result = KeyboardHookManager.shared.start()
+        if result == .started {
+            AccessibilityPermission.markGranted()
+        }
         RustBridge.setEnabled(appState.isEnabled)
         RustBridge.setMethod(appState.currentMethod.rawValue)
 
@@ -349,6 +398,10 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
         // Sync shortcuts and start per-app mode manager
         appState.syncShortcutsToEngine()
+
+        // startEngine() runs again after permission is re-granted; start these only once.
+        guard !engineServicesStarted else { return result }
+        engineServicesStarted = true
         PerAppModeManager.shared.start()
 
         // Background auto-update (check every 1h, download silently)
@@ -358,6 +411,64 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
         stateObserver = NotificationCenter.default.addObserver(
             forName: .updateStateChanged, object: nil, queue: .main
         ) { [weak self] _ in self?.syncUpdateMenuItem() }
+        return result
+    }
+
+    /// React to the outcome of starting the event tap.
+    private func handleEngineStart(_ result: KeyboardHookManager.StartResult) {
+        switch result {
+        case .started:
+            break
+        case .tapFailed:
+            // Trusted but no event tap: a relaunch usually fixes it.
+            showOnboarding(step: .restartNeeded)
+        case .notTrusted:
+            flagPermissionLost()
+        }
+    }
+
+    // MARK: - Accessibility Permission
+
+    /// Mark permission as lost, update the UI and show the dedicated onboarding step once.
+    private func flagPermissionLost() {
+        guard !appState.isAccessibilityLost else { return }
+        appState.setAccessibilityLost(true)
+        showOnboarding(step: .permissionLost)
+
+        // Keep watching even if the window is closed, so the engine restarts once re-granted.
+        permissionPollTimer?.invalidate()
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            if AccessibilityPermission.isTrusted {
+                self?.handlePermissionRestored()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        permissionPollTimer = timer
+    }
+
+    @objc private func handlePermissionLost() {
+        flagPermissionLost()
+    }
+
+    @objc private func handlePermissionRestored() {
+        guard appState.isAccessibilityLost else { return }
+        permissionPollTimer?.invalidate()
+        permissionPollTimer = nil
+        appState.setAccessibilityLost(false)
+        AccessibilityPermission.markGranted()
+
+        // First-time users are still in onboarding; startEngine() runs from finish().
+        guard UserDefaults.standard.bool(forKey: SettingsKey.hasCompletedOnboarding) else { return }
+        let result = startEngine()
+        if result == .started {
+            onboardingWindow?.close()
+        } else {
+            handleEngineStart(result)
+        }
+    }
+
+    @objc private func showPermissionLost() {
+        showOnboarding(step: .permissionLost)
     }
 
     // MARK: - Status Button
@@ -370,6 +481,7 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
             let isSecureInputBlocked = appState.shouldShowSecureInputWarning
             let observer = InputSourceObserver.shared
             let iconState = StatusBarIconPresentation.iconState(
+                accessibilityLost: appState.isAccessibilityLost,
                 showSecureInputWarning: isSecureInputBlocked,
                 isCurrentAppDisabled: appState.isCurrentAppDisabled,
                 inputSourceAllowed: observer.isAllowedInputSource,
@@ -377,18 +489,24 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
                 isEnabled: appState.isEnabled
             )
             switch iconState {
+            case .accessibilityLost:
+                button.image = accessibilityLostIcon
             case .secureInput:
                 button.image = secureInputIcon
             case let .text(text):
                 button.image = createStatusIcon(text: text)
             }
-            button.toolTip = isSecureInputBlocked
-                ? SecureInputPresentation.tooltip(holderName: appState.secureInputHolderName)
-                : nil
+            button.toolTip = if appState.isAccessibilityLost {
+                "Gõ Nhanh đã mất quyền Accessibility. Mở menu để cấp lại."
+            } else if isSecureInputBlocked {
+                SecureInputPresentation.tooltip(holderName: appState.secureInputHolderName)
+            } else {
+                nil
+            }
         }
     }
 
-    private func createSecureInputIcon() -> NSImage {
+    private func createSecureInputIcon(symbol symbolName: String = "lock.fill") -> NSImage {
         let width: CGFloat = 22
         let height: CGFloat = 16
         let image = NSImage(size: NSSize(width: width, height: height))
@@ -401,8 +519,8 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
         path.fill()
 
         if let symbol = NSImage(
-            systemSymbolName: "lock.fill",
-            accessibilityDescription: "Secure Input"
+            systemSymbolName: symbolName,
+            accessibilityDescription: symbolName == "lock.fill" ? "Secure Input" : "Accessibility"
         )?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10, weight: .bold)) {
             let symbolSize = symbol.size
             let symbolRect = NSRect(
@@ -479,7 +597,7 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
     @objc private func onboardingDidComplete() {
         updateStatusButton()
-        startEngine()
+        handleEngineStart(startEngine())
         enableLaunchAtLogin()
     }
 
@@ -493,16 +611,20 @@ class MenuBarController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
     // MARK: - Windows
 
-    private func showOnboarding() {
+    private func showOnboarding(step: OnboardingStep = .welcome) {
+        // Rebuild the content each time so the requested step is shown (and no stale state remains).
+        let controller = NSHostingController(rootView: OnboardingView(initialStep: step))
         if onboardingWindow == nil {
-            let view = OnboardingView()
-            let controller = NSHostingController(rootView: view)
-            onboardingWindow = NSWindow(contentViewController: controller)
-            onboardingWindow?.title = AppMetadata.name
-            onboardingWindow?.styleMask = [.titled, .closable]
-            onboardingWindow?.setContentSize(controller.view.fittingSize)
-            onboardingWindow?.center()
+            let window = NSWindow(contentViewController: controller)
+            window.title = AppMetadata.name
+            window.styleMask = [.titled, .closable]
+            window.isReleasedWhenClosed = false
+            onboardingWindow = window
+        } else {
+            onboardingWindow?.contentViewController = controller
         }
+        onboardingWindow?.setContentSize(controller.view.fittingSize)
+        onboardingWindow?.center()
         onboardingWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -679,23 +801,29 @@ struct MenuBarToggle: View {
 // MARK: - Status Bar Icon Presentation
 
 enum StatusBarIconState: Equatable {
+    case accessibilityLost
     case secureInput
     case text(String)
 }
 
 enum StatusBarIconPresentation {
     /// Resolve menubar status icon with priority:
+    /// 0. Accessibility permission lost (warning icon)
     /// 1. Secure Input warning (lock icon)
     /// 2. Current app in disabled list ("E")
     /// 3. Non-allowed input source display character (e.g. "あ", "中")
     /// 4. Enabled ("V") or disabled ("E") on allowed input source
     static func iconState(
+        accessibilityLost: Bool = false,
         showSecureInputWarning: Bool,
         isCurrentAppDisabled: Bool,
         inputSourceAllowed: Bool,
         inputSourceDisplayChar: String,
         isEnabled: Bool
     ) -> StatusBarIconState {
+        if accessibilityLost {
+            return .accessibilityLost
+        }
         if showSecureInputWarning {
             return .secureInput
         }

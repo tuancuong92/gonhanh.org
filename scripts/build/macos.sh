@@ -222,8 +222,12 @@ if [ -d "GoNhanh.xcodeproj" ]; then
             build/Release/GoNhanh.app
         echo "Signed with Developer ID: $APPLE_SIGNING_IDENTITY"
     else
-        # Use Developer ID cert if available, fallback to ad-hoc
-        DEV_CERT=$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -1 | sed 's/.*"\(.*\)".*/\1/' || echo "")
+        # Prefer a stable identity so the Accessibility (TCC) grant survives rebuilds:
+        # Apple Development, then Developer ID Application, then ad-hoc.
+        DEV_CERT=$(security find-identity -v -p codesigning | grep "Apple Development" | head -1 | sed 's/.*"\(.*\)".*/\1/' || echo "")
+        if [ -z "$DEV_CERT" ]; then
+            DEV_CERT=$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -1 | sed 's/.*"\(.*\)".*/\1/' || echo "")
+        fi
         if [ -n "$DEV_CERT" ]; then
             codesign --force --deep --sign "$DEV_CERT" \
                 --entitlements GoNhanh.entitlements \
@@ -233,7 +237,13 @@ if [ -d "GoNhanh.xcodeproj" ]; then
             codesign --force --deep --sign - \
                 --entitlements GoNhanh.entitlements \
                 build/Release/GoNhanh.app
-            echo "Signed with ad-hoc identity (development only)"
+            echo ""
+            echo "WARNING: Signed with ad-hoc identity (development only)."
+            echo "WARNING: No 'Apple Development' or 'Developer ID Application' certificate found."
+            echo "WARNING: The Accessibility permission is tied to this exact binary and must be"
+            echo "WARNING: re-granted after EVERY build. Use the in-app \"Đặt lại quyền\" button,"
+            echo "WARNING: or install a signing certificate for a stable identity."
+            echo ""
         fi
     fi
 
@@ -241,23 +251,6 @@ if [ -d "GoNhanh.xcodeproj" ]; then
     echo "Verifying signature..."
     codesign -vvv --deep --strict build/Release/GoNhanh.app
     echo "Signature verified!"
-
-    # Grant Accessibility permission (update TCC database with new csreq)
-    BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" build/Release/GoNhanh.app/Contents/Info.plist)
-    TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
-    NEW_CSREQ=$(codesign -d -r- build/Release/GoNhanh.app 2>&1 | awk -F ' => ' '/designated/{print $2}' | csreq -r- -b /dev/stdout | xxd -p | tr -d '\n' | tr '[:lower:]' '[:upper:]')
-    OLD_CSREQ=$(sqlite3 "$TCC_DB" "SELECT hex(csreq) FROM access WHERE service='kTCCServiceAccessibility' AND client='$BUNDLE_ID'" 2>/dev/null || echo "")
-    if [ "$NEW_CSREQ" != "$OLD_CSREQ" ]; then
-        echo "Updating Accessibility permission..."
-        sudo sqlite3 "$TCC_DB" "
-            DELETE FROM access WHERE service='kTCCServiceAccessibility' AND client='$BUNDLE_ID';
-            INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, indirect_object_identifier_type, indirect_object_identifier, flags, last_modified)
-            VALUES ('kTCCServiceAccessibility', '$BUNDLE_ID', 0, 2, 4, 1, X'$NEW_CSREQ', 0, 'UNUSED', 0, CAST(strftime('%s','now') AS INTEGER));
-        "
-        echo "✅ Accessibility granted"
-    else
-        echo "✅ Accessibility: already granted"
-    fi
 
     # Notarize if requested
     if [ "$NOTARIZE_APP" = true ]; then

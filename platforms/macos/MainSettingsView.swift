@@ -74,6 +74,8 @@ class AppState: ObservableObject {
         }
     }
 
+    /// Accessibility grant is missing or stale; the engine is stopped until it is re-granted.
+    @Published private(set) var isAccessibilityLost = false
     @Published private(set) var isSecureInputBlocked = false
     /// App reported by macOS as holding Secure Input; nil when unknown or not blocked.
     @Published private(set) var secureInputHolderName: String?
@@ -88,6 +90,15 @@ class AppState: ObservableObject {
             inputSourceAllowed: InputSourceObserver.shared.isAllowedInputSource,
             secureInputBlocked: isSecureInputBlocked
         )
+    }
+
+    func setAccessibilityLost(_ lost: Bool) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.setAccessibilityLost(lost) }
+            return
+        }
+        guard isAccessibilityLost != lost else { return }
+        isAccessibilityLost = lost
     }
 
     func setSecureInputBlocked(_ blocked: Bool, holderName: String? = nil) {

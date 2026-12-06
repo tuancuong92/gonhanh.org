@@ -32,6 +32,26 @@ jobs:
           workspaces: core
 
       # ============================================================
+      # SIGNING CHECK
+      # ============================================================
+      - name: Warn when build is ad-hoc signed
+        if: ${{ env.APPLE_SIGNING_IDENTITY == '' }}
+        env:
+          REQUIRE_DEVELOPER_ID: ${{ vars.REQUIRE_DEVELOPER_ID }}
+        run: |
+          MSG="APPLE_SIGNING_IDENTITY is empty: this build is ad-hoc signed. Users will lose the Accessibility permission after updating."
+          echo "::warning::$MSG"
+          {
+            echo "### :warning: Ad-hoc signed build"
+            echo ""
+            echo "$MSG"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$REQUIRE_DEVELOPER_ID" = "true" ]; then
+            echo "::error::REQUIRE_DEVELOPER_ID is 'true' but no Developer ID signing identity is configured."
+            exit 1
+          fi
+
+      # ============================================================
       # APPLE DEVELOPER CERTIFICATE SETUP
       # ============================================================
       - name: Install Apple Developer Certificate
